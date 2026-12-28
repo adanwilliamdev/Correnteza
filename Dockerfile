@@ -6,10 +6,10 @@ RUN mvn -q -B package
 
 FROM eclipse-temurin:21-jre
 RUN useradd --system broker && mkdir /data && chown broker /data
-COPY --from=build /src/target/mini-broker.jar /app/mini-broker.jar
+COPY --from=build /src/target/correnteza.jar /app/correnteza.jar
 USER broker
-ENV MB_HOST=0.0.0.0 MB_DATA_DIR=/data
+ENV CORRENTEZA_HOST=0.0.0.0 CORRENTEZA_DATA_DIR=/data
 VOLUME /data
 EXPOSE 9092 9093
-ENTRYPOINT ["java", "-jar", "/app/mini-broker.jar"]
+ENTRYPOINT ["java", "-jar", "/app/correnteza.jar"]
 CMD ["server"]

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Correnteza</title>
+<style>
+  :root { --bg:#0b1618; --card:#12232700; --line:#20383d; --text:#e6f1ef; --muted:#8aa6a6; --water:#3fd0c0; --warn:#f2b84b; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--text); font:15px/1.5 system-ui,sans-serif; padding:32px 16px; }
+  main { max-width:960px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:24px; }
+  h1 { font-size:24px; letter-spacing:-.02em; }
+  h2 { font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.1em; margin:32px 0 10px; }
+  #state { color:var(--water); font-size:13px; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); border-block:1px solid var(--line); }
+  .stat { padding:14px 0; }
+  .stat b { display:block; font-size:28px; font-variant-numeric:tabular-nums; }
+  .stat span { color:var(--muted); font-size:13px; }
+  svg { width:100%; height:90px; display:block; }
+  polyline { fill:none; stroke:var(--water); stroke-width:2; vector-effect:non-scaling-stroke; }
+  .scroll { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th,td { text-align:left; padding:8px 12px 8px 0; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; font-size:13px; }
+  .behind { color:var(--warn); font-weight:600; }
+  .empty { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Correnteza</h1><span id="state">conectando…</span></header>
+  <div class="stats">
+    <div class="stat"><b id="rate">0</b><span>mensagens por segundo</span></div>
+    <div class="stat"><b id="produced">0</b><span>produzidas</span></div>
+    <div class="stat"><b id="fetched">0</b><span>entregues</span></div>
+    <div class="stat"><b id="duplicates">0</b><span>duplicatas barradas</span></div>
+    <div class="stat"><b id="connections">0</b><span>conexões</span></div>
+  </div>
+  <h2>Escrita nos últimos 2 minutos</h2>
+  <svg viewBox="0 0 59 100" preserveAspectRatio="none" role="img" aria-label="Mensagens por segundo"><polyline id="chart"/></svg>
+  <h2>Partições</h2>
+  <div class="scroll"><table><thead><tr><th>Tópico</th><th>Partição</th><th>Offset inicial</th><th>Offset final</th></tr></thead><tbody id="topics"></tbody></table></div>
+  <h2>Consumer groups</h2>
+  <div class="scroll"><table><thead><tr><th>Grupo</th><th>Tópico</th><th>Partição</th><th>Confirmado</th><th>Atraso</th></tr></thead><tbody id="groups"></tbody></table></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fmt = n => n.toLocaleString('pt-BR');
+const history = Array(60).fill(0);
+let previous = null;
+
+function rows(id, data, emptyText) {
+  const body = $(id);
+  body.replaceChildren();
+  if (!data.length) data = [[emptyText]];
+  for (const cells of data) {
+    const tr = body.insertRow();
+    for (const cell of cells) {
+      const td = tr.insertCell();
+      td.textContent = typeof cell === 'object' ? cell.text : cell;
+      if (typeof cell === 'object') td.className = cell.class;
+      if (cells.length === 1) { td.colSpan = 5; td.className = 'empty'; }
+    }
+  }
+}
+
+async function refresh() {
+  try {
+    const response = await fetch('/api/status');
+    if (!response.ok) throw new Error(response.status);
+    const s = await response.json();
+    const now = performance.now();
+    const rate = previous ? Math.max(0, (s.produced - previous.produced) / ((now - previous.at) / 1000)) : 0;
+    previous = { produced: s.produced, at: now };
+    history.push(rate); history.shift();
+    const max = Math.max(1, ...history);
+    $('chart').setAttribute('points', history.map((v, i) => `${i},${98 - v / max * 94}`).join(' '));
+    $('rate').textContent = fmt(Math.round(rate));
+    for (const k of ['produced', 'fetched', 'duplicates', 'connections']) $(k).textContent = fmt(s[k]);
+    rows('topics', s.topics.flatMap(t => t.partitions.map((p, i) => [t.name, i, fmt(p.start), fmt(p.end)])),
+         'Nenhum tópico ainda. Crie um com: create-topic pedidos 3');
+    rows('groups', s.groups.map(g => [g.group, g.topic, g.partition, fmt(g.committed),
+         { text: fmt(g.lag), class: g.lag > 0 ? 'behind' : '' }]), 'Nenhum consumo confirmado ainda.');
+    $('state').textContent = 'ao vivo';
+  } catch (e) {
+    $('state').textContent = 'broker indisponível';
+  }
+  setTimeout(refresh, 2000);
+}
+refresh();
+</script>
+</body>
+</html>

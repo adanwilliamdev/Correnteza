@@ -1,103 +1,176 @@
-# Mini-broker
+<div align="center">
 
-Broker de mensagens inspirado no Kafka, escrito do zero em **Java 21**, sem dependências em produção.
-Feito para estudar o que existe por baixo de um broker: log append-only, recuperação de falhas,
-protocolo binário sobre TCP, concorrência com virtual threads e consumer groups.
+# 🌊 Correnteza
 
-> Projeto de estudo. É um único nó, **sem replicação, autenticação ou TLS**. Não exponha em rede pública.
+**Um broker de mensagens no estilo Kafka, escrito do zero em Java 21.**
+
+Sem frameworks e sem dependências em produção.
+
+![Java](https://img.shields.io/badge/Java-21-orange)
+![CI](https://github.com/adanwilliamdev/correnteza/actions/workflows/ci.yml/badge.svg)
+
+<img src="docs/painel.png" alt="Painel do Correnteza com vazão, partições e atraso dos consumer groups" width="760">
+
+</div>
+
+## Por que este projeto existe
+
+Usar Kafka é uma coisa; entender o que acontece por dentro é outra. O Correnteza implementa as peças
+principais de um broker: log em disco, recuperação após queda, protocolo binário sobre TCP,
+concorrência, consumer groups e produtor idempotente.
 
 ## Recursos
 
-- Tópicos com partições; a mesma chave vai sempre para a mesma partição
-- Log segmentado com CRC32 por registro e índice esparso
-- Recuperação após queda: registros incompletos ou corrompidos no fim do segmento são truncados
-- `acks=1` responde só depois do fsync; `acks=0` responde sem esperar o disco
-- Retenção por idade e por tamanho
-- Consumer groups com rebalanceamento, heartbeat e bloqueio de commits de membros desatualizados
-- Long polling no consumo
-- Backpressure por número de conexões e por bytes em voo
-- `/health` e `/metrics` (formato Prometheus), incluindo lag por grupo
+| | |
+|---|---|
+| **Armazenamento** | Log segmentado, CRC32 por registro, índice esparso, retenção por idade e tamanho |
+| **Durabilidade** | `acks=1` com fsync e *group commit*; recuperação que trunca escritas incompletas |
+| **Produtor** | Idempotente: reenvia após falha de rede sem duplicar |
+| **Consumo** | Consumer groups com rebalanceamento, heartbeat, *fencing* por geração e long polling |
+| **Proteção** | Token de acesso, limite de conexões, orçamento de bytes em voo, validação de nomes e frames |
+| **Operação** | Painel web ao vivo, métricas Prometheus, Docker e CI |
 
-## Como rodar
+## Começando
+
+Requisitos: JDK 21 e Maven 3.9+, ou apenas Docker.
 
 ```bash
 mvn verify
-java -jar target/mini-broker.jar server
+java -jar target/correnteza.jar server
 ```
 
-Ou com Docker: `docker compose up --build`
+Abra o painel em **http://localhost:9093**.
 
-Em outro terminal:
+Em outro terminal (Linux/macOS):
 
 ```bash
-alias mb='java -jar target/mini-broker.jar'
-mb create-topic pedidos 3
-mb consume pedidos faturamento            # deixe rodando (abra dois para ver o rebalanceamento)
-echo "pedido criado" | mb produce pedidos --key cliente-42
-curl localhost:9093/metrics
+alias cr='java -jar target/correnteza.jar'
+cr create-topic pedidos 3
+echo "pedido criado" | cr produce pedidos --key cliente-42
+cr consume pedidos faturamento
 ```
+
+No Windows (PowerShell), troque o `alias` por:
+
+```powershell
+function cr { $input | java -jar target\correnteza.jar @args }
+```
+
+Com Docker: `docker compose up --build`
+
+Para ver o rebalanceamento, rode `cr consume pedidos faturamento` em dois terminais.
 
 ## Usando em Java
 
 ```java
-try (var client = new MiniClient("localhost", 9092)) {
-    client.createTopic("pedidos", 3);
-    client.send("pedidos", "cliente-42", "pedido criado");
+try (var admin = new Client("localhost", 9092)) {
+    admin.createTopic("pedidos", 3);
+}
 
-    try (var consumer = new GroupConsumer(client, "faturamento", "pedidos")) {
-        consumer.poll(1000, (partition, record) -> System.out.println(new String(record.value())));
-    }
+try (var producer = new Producer("localhost", 9092)) {
+    producer.send("pedidos", "cliente-42", "pedido criado");
+}
+
+try (var client = new Client("localhost", 9092);
+     var consumer = new GroupConsumer(client, "faturamento", "pedidos")) {
+    consumer.poll(1000, (partition, record) -> System.out.println(new String(record.value())));
 }
 ```
 
 ## Arquitetura
 
-```
-cliente ──TCP──> BrokerServer ──> RequestHandler ──┬─> TopicStore ─> PartitionLog ─> Segment
-                 (conexões,        (comandos)      ├─> OffsetStore
-                  backpressure)                    └─> GroupCoordinator
+```mermaid
+flowchart LR
+    P[Producer] -->|TCP| S[BrokerServer]
+    C[GroupConsumer] -->|TCP| S
+    S --> H[RequestHandler]
+    H --> T[TopicStore]
+    T --> L[PartitionLog]
+    L --> G[Segment .log]
+    H --> O[OffsetStore]
+    H --> R[GroupCoordinator]
+    S --> M[Painel e métricas :9093]
 ```
 
-| Pacote     | Responsabilidade |
-|------------|------------------|
-| `storage`  | Registros, segmentos, tópicos e offsets em disco |
-| `broker`   | Servidor, execução dos comandos, configuração e métricas |
+| Pacote | Responsabilidade |
+|---|---|
+| `storage` | Registros, segmentos, tópicos, offsets e estado dos produtores |
+| `broker` | Servidor, comandos, configuração, painel e métricas |
 | `consumer` | Membros dos grupos e atribuição de partições |
-| `protocol` | Frames, códigos de comando e erro, leitura segura de payloads |
-| `client`   | Cliente TCP e consumidor em grupo |
-| `cli`      | Linha de comando |
+| `protocol` | Frames, códigos e leitura segura de payloads |
+| `client` | `Client`, `Producer` e `GroupConsumer` |
+| `cli` | Linha de comando |
 
-Dados em disco:
+## Como funciona
 
-```
-data/
-  topics/<topico>/p<N>/00000000000000000000.log
-  offsets/<grupo>.offsets
+### Group commit
+
+O `fsync` é a parte cara da escrita durável. Ele acontece **fora** do lock de escrita: enquanto uma
+thread sincroniza o disco, as outras continuam gravando, e o próximo `fsync` cobre todas de uma vez.
+
+### Produtor idempotente
+
+Se a conexão cai depois que o broker gravou, mas antes de a resposta chegar, um reenvio comum
+duplicaria a mensagem. Cada registro carrega `producerId` e `sequence`; o broker reconhece o que já
+tem e devolve o offset original. O estado é reconstruído do próprio log após reiniciar.
+
+A garantia vale para as retentativas de uma mesma instância de `Producer`, por partição.
+
+### Consumer groups
+
+Cada entrada ou saída de membro cria uma nova **geração** e redistribui as partições. Um consumidor
+que ficou para trás não consegue confirmar offsets com a geração antiga. A entrega é
+**pelo menos uma vez**, então o processamento deve ser idempotente.
+
+## Desempenho
+
+Escrita durável (um registro de 100 bytes por chamada, direto no `PartitionLog`, sem rede), em uma
+VM Linux de 2 vCPUs, antes e depois do group commit, duas rodadas:
+
+| Produtores concorrentes | Antes | Com group commit |
+|---|---|---|
+| 32 | ~9.000 msg/s | 11.000 a 13.000 msg/s |
+
+Com um único produtor a variação entre rodadas foi grande demais para comparar. Os números dependem
+muito do disco. Meça no seu:
+
+```bash
+cr bench 100000 100 1 32    # mensagens, bytes, lote, produtores
 ```
 
 ## Configuração
 
 | Variável | Padrão |
 |---|---|
-| `MB_HOST` | `127.0.0.1` |
-| `MB_PORT` / `MB_METRICS_PORT` | `9092` / `9093` (`-1` desliga as métricas) |
-| `MB_DATA_DIR` | `data` |
-| `MB_MAX_CONNECTIONS` | `1024` |
-| `MB_MAX_REQUEST_BYTES` | 8 MiB |
-| `MB_MAX_IN_FLIGHT_BYTES` | 64 MiB |
-| `MB_SEGMENT_BYTES` | 64 MiB |
-| `MB_RETENTION_MS` / `MB_RETENTION_BYTES` | 24 h / 512 MiB por partição (`0` = sem limite) |
-| `MB_SESSION_TIMEOUT_MS` | `10000` |
+| `CORRENTEZA_HOST` | `127.0.0.1` |
+| `CORRENTEZA_PORT` / `CORRENTEZA_METRICS_PORT` | `9092` / `9093` (`-1` desliga o HTTP) |
+| `CORRENTEZA_TOKEN` | vazio (sem autenticação) |
+| `CORRENTEZA_DATA_DIR` | `correnteza-data` |
+| `CORRENTEZA_MAX_CONNECTIONS` | `1024` |
+| `CORRENTEZA_MAX_REQUEST_BYTES` | 8 MiB |
+| `CORRENTEZA_MAX_IN_FLIGHT_BYTES` | 64 MiB |
+| `CORRENTEZA_SEGMENT_BYTES` | 64 MiB |
+| `CORRENTEZA_RETENTION_MS` / `CORRENTEZA_RETENTION_BYTES` | 24 h / 512 MiB por partição (`0` = sem limite) |
+| `CORRENTEZA_SESSION_TIMEOUT_MS` | `10000` |
+
+Com token, o painel pede usuário e senha: o usuário é qualquer um e a senha é o token.
+
+| HTTP (porta 9093) | |
+|---|---|
+| `/` | Painel |
+| `/api/status` | Estado em JSON |
+| `/metrics` | Formato Prometheus |
+| `/health` | Verificação de saúde (sem token) |
 
 ## Protocolo
 
-Frame: `[tamanho:int32][código:byte][payload]`. Inteiros em big-endian; `string` e `bytes` são
-`[tamanho:int32][dados]`, com `-1` para nulo. A resposta usa o código `0x00` (OK) ou
-`0x7F` (erro: `codigo:int16, mensagem:string`).
+Frame: `[tamanho:int32][código:byte][payload]`, em big-endian. `string` e `bytes` são
+`[tamanho:int32][dados]`, com `-1` para nulo. Respostas usam `00` (OK) ou `7F`
+(erro: `codigo:int16, mensagem:string`).
 
 | Código | Comando | Requisição | Resposta |
 |---|---|---|---|
-| `01` | PRODUCE | topico, particao:i32, acks:i32, n:i32, n × (chave, valor) | primeiro:i64, ultimo:i64 |
+| `01` | PRODUCE | topico, particao:i32, acks:i32, producerId:i64, sequencia:i32, n:i32, n × (chave, valor) | primeiro:i64, ultimo:i64 |
 | `02` | FETCH | topico, particao:i32, offset:i64, maxBytes:i32, maxEsperaMs:i32 | fim:i64, n:i32, n × registro |
 | `03` | COMMIT_OFFSET | grupo, topico, particao:i32, offset:i64, membro, geracao:i32 | vazio |
 | `04` | FETCH_OFFSET | grupo, topico, particao:i32 | offset:i64 |
@@ -106,25 +179,26 @@ Frame: `[tamanho:int32][código:byte][payload]`. Inteiros em big-endian; `string
 | `07` | JOIN_GROUP | grupo, topico, membro | membro, geracao:i32, n:i32, n × i32 |
 | `08` | HEARTBEAT | grupo, topico, membro | igual a JOIN_GROUP |
 | `09` | LEAVE_GROUP | grupo, topico, membro | vazio |
+| `0A` | INIT_PRODUCER | vazio | producerId:i64 |
+| `0B` | AUTH | token | vazio |
 
 Erros: `0` requisição inválida, `1` tópico desconhecido, `2` backpressure, `3` membro desconhecido,
-`4` rebalanceamento necessário, `5` erro interno.
+`4` rebalanceamento necessário, `5` erro interno, `6` não autorizado, `7` sequência fora de ordem.
 
-Registro: `[crc32:4][magic:1][flags:1][timestamp:8][offset:8][keyLen:4][key][valLen:4][val]`
+Registro:
+`[crc32:4][magic:1][flags:1][timestamp:8][offset:8][producerId:8][sequence:4][keyLen:4][key][valLen:4][val]`
 
-## Decisões e limites
+## Limites conhecidos
 
-- **Entrega pelo menos uma vez.** O offset é confirmado depois do processamento, então pode haver
-  repetição. Os consumidores devem ser idempotentes.
-- **Lote não é transação.** O lote é validado antes de gravar, mas uma queda no meio da escrita
-  pode deixar só o começo dele.
-- **Índice em memória**, reconstruído na abertura: simples e sempre coerente com o log, ao custo de
-  um início mais lento com muitos dados.
-- **Um lock por partição** para leitura e escrita. O fsync de `acks=1` acontece dentro dele, sem
-  agrupamento de commits.
+- **Um único nó, sem replicação.** Perder o disco é perder os dados.
+- **Sem TLS.** O token trafega em texto puro; não exponha em rede pública.
+- Um lote não é uma transação: uma queda pode deixar só o começo dele (o reenvio do `Producer` completa).
+- Índice e estado dos produtores são reconstruídos lendo o log, então o início fica mais lento com muitos dados.
 - O fsync cobre o conteúdo dos arquivos, não a entrada de diretório de segmentos recém-criados.
-- Os grupos ficam em memória: após reiniciar o broker, os consumidores entram de novo sozinhos.
+- Os membros dos grupos ficam em memória e entram de novo sozinhos após um reinício.
 
-## Próximos passos possíveis
+## Próximos passos
 
-Group commit, replicação líder/seguidor, produtor idempotente, compactação por chave e TLS.
+- [ ] Replicação líder/seguidor
+- [ ] TLS
+- [ ] Compactação por chave
