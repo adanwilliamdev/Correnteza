@@ -42,19 +42,37 @@ public final class Producer implements AutoCloseable {
     /** Envia texto. A mesma chave vai sempre para a mesma partição; sem chave, alterna. */
     public synchronized Client.ProduceResult send(String topic, String key, String value)
             throws IOException {
-        Integer partitions = partitionCounts.get(topic);
-        if (partitions == null) {
-            partitions = connection().listTopics().get(topic);
-            if (partitions == null) {
-                throw new BrokerException(ErrorCode.UNKNOWN_TOPIC, "Tópico inexistente: " + topic);
-            }
-            partitionCounts.put(topic, partitions);
-        }
+        int partitions = partitionCount(topic);
         byte[] k = key == null ? null : key.getBytes(StandardCharsets.UTF_8);
         int partition = k == null
                 ? Math.floorMod(roundRobin++, partitions)
                 : Client.partitionFor(k, partitions);
         return send(topic, partition, List.of(new Entry(k, value.getBytes(StandardCharsets.UTF_8))));
+    }
+
+    private int partitionCount(String topic) throws IOException {
+        Integer cached = partitionCounts.get(topic);
+        if (cached != null) return cached;
+        IOException failure = null;
+        for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
+            if (attempt > 0) backOff(attempt);
+            try {
+                Integer count = connection().listTopics().get(topic);
+                if (count == null) {
+                    throw new BrokerException(ErrorCode.UNKNOWN_TOPIC, "Tópico inexistente: " + topic);
+                }
+                partitionCounts.put(topic, count);
+                return count;
+            } catch (BrokerException e) {
+                if (e.code() != ErrorCode.BACKPRESSURE) throw e;
+                failure = e;
+                disconnect();
+            } catch (IOException e) {
+                failure = e;
+                disconnect();
+            }
+        }
+        throw failure;
     }
 
     /** Envia um lote para uma partição, aguardando o fsync. */
