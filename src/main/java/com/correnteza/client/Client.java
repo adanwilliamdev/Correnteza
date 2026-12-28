@@ -22,6 +22,8 @@ import java.util.List;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.zip.CRC32;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
 
 /** Cliente do broker. Uma requisição por vez em uma conexão; thread-safe. */
 public final class Client implements AutoCloseable {
@@ -33,6 +35,7 @@ public final class Client implements AutoCloseable {
     private final String host;
     private final int port;
     private final String token;
+    private final SSLContext tls;
     private Socket socket;
     private DataInputStream in;
     private DataOutputStream out;
@@ -44,6 +47,12 @@ public final class Client implements AutoCloseable {
 
     /** @param token o mesmo de CORRENTEZA_TOKEN no broker; vazio se não houver */
     public Client(String host, int port, String token) throws IOException {
+        this(host, port, token, null);
+    }
+
+    /** @param tls null para conexão sem criptografia */
+    public Client(String host, int port, String token, SSLContext tls) throws IOException {
+        this.tls = tls;
         this.host = host;
         this.port = port;
         this.token = token;
@@ -52,7 +61,7 @@ public final class Client implements AutoCloseable {
 
     /** Abre outra conexão com o mesmo broker e token. */
     Client duplicate() throws IOException {
-        return new Client(host, port, token);
+        return new Client(host, port, token, tls);
     }
 
     private void connect() throws IOException {
@@ -61,6 +70,14 @@ public final class Client implements AutoCloseable {
             s.connect(new InetSocketAddress(host, port), 5_000);
             s.setSoTimeout(60_000);
             s.setTcpNoDelay(true);
+            if (tls != null) {
+                SSLSocket secure = (SSLSocket) tls.getSocketFactory().createSocket(s, host, port, true);
+                var parameters = secure.getSSLParameters();
+                parameters.setEndpointIdentificationAlgorithm("HTTPS"); // confere o nome do certificado
+                secure.setSSLParameters(parameters);
+                s = secure;
+                secure.startHandshake();
+            }
             in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
             out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
             socket = s;
@@ -142,6 +159,18 @@ public final class Client implements AutoCloseable {
     public long fetchOffset(String group, String topic, int partition) throws IOException {
         return call(Commands.FETCH_OFFSET, new PayloadWriter()
                 .putString(group).putString(topic).putInt(partition)).getLong();
+    }
+
+    /** Offsets confirmados de todos os grupos: grupo → ("topico:particao" → offset). */
+    public SortedMap<String, SortedMap<String, Long>> groupOffsets() throws IOException {
+        PayloadReader r = call(Commands.GROUP_OFFSETS, new PayloadWriter());
+        SortedMap<String, SortedMap<String, Long>> groups = new TreeMap<>();
+        for (int g = r.getInt(); g > 0; g--) {
+            SortedMap<String, Long> offsets = new TreeMap<>();
+            groups.put(r.getString(), offsets);
+            for (int n = r.getInt(); n > 0; n--) offsets.put(r.getString(), r.getLong());
+        }
+        return groups;
     }
 
     public Membership joinGroup(String group, String topic, String memberId) throws IOException {
