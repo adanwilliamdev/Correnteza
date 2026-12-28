@@ -2,7 +2,7 @@ services:
   broker:
     build: .
     ports:
-      # Sem TLS: publique apenas na própria máquina.
+      # TLS desligado neste compose: publique apenas na própria máquina (veja "TLS" no README).
       - "127.0.0.1:9092:9092"
       - "127.0.0.1:9093:9093"
     environment:
