@@ -1,7 +1,14 @@
 package com.correnteza.storage;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.Predicate;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -42,6 +49,10 @@ public final class PartitionLog implements AutoCloseable {
                     .map(n -> Long.parseLong(n.substring(0, 20)))
                     .sorted()
                     .toList();
+        }
+        // Sobras de uma compactação interrompida: o segmento original continua intacto.
+        try (var leftovers = Files.newDirectoryStream(dir, "*.compacting")) {
+            for (Path p : leftovers) Files.delete(p);
         }
         for (long base : bases) segments.add(openSegment(base, base == bases.getLast()));
         if (segments.isEmpty()) segments.add(openSegment(0, true));
@@ -159,7 +170,14 @@ public final class PartitionLog implements AutoCloseable {
             } catch (ClosedChannelException e) {
                 // A retenção apagou um segmento durante a leitura (ou o log foi fechado):
                 // tira um novo retrato; ensureOpen() encerra o laço se o log fechou.
-                if (Thread.currentThread().isInterrupted()) throw e;
+                // Só repete se algum segmento do retrato foi mesmo trocado ou removido.
+                lock.lock();
+                try {
+                    ensureOpen();
+                    if (views.stream().allMatch(v -> segments.contains(v.segment()))) throw e;
+                } finally {
+                    lock.unlock();
+                }
             }
         }
     }
@@ -178,6 +196,112 @@ public final class PartitionLog implements AutoCloseable {
         try {
             while (!closed && active().nextOffset() <= offset && nanos > 0) {
                 nanos = appended.awaitNanos(nanos);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Grava registros vindos do líder, mantendo offset, horário e produtor originais. */
+    public void appendReplica(List<Record> records) throws IOException {
+        lock.lock();
+        try {
+            ensureOpen();
+            for (Record r : records) {
+                if (r.offset() < active().nextOffset()) {
+                    throw new IOException("Offset replicado fora de ordem: " + r.offset());
+                }
+                if (active().size() >= config.maxSegmentBytes()) roll();
+                active().append(r);
+                producers.track(r);
+            }
+            appended.signalAll();
+        } finally {
+            lock.unlock();
+        }
+        sync(records.getLast().offset() + 1);
+    }
+
+    private static final long TOMBSTONE_RETENTION_MILLIS = 24L * 3600 * 1000;
+    private long compactedUpTo;
+
+    /**
+     * Mantém, nos segmentos fechados, só o registro mais recente de cada chave. Ficam também
+     * os registros sem chave e, por 24 h, os tombstones e o último registro de cada produtor
+     * (para a idempotência sobreviver a um reinício). Os offsets não mudam.
+     * Só segmentos fechados são considerados, porque já passaram por fsync.
+     * Não chame de mais de uma thread ao mesmo tempo.
+     */
+    public void compact() throws IOException {
+        List<Segment> closedSegments;
+        long upTo;
+        lock.lock();
+        try {
+            if (closed) return;
+            upTo = active().baseOffset();
+            if (upTo == compactedUpTo) return; // nada novo desde a última vez
+            closedSegments = List.copyOf(segments.subList(0, segments.size() - 1));
+        } finally {
+            lock.unlock();
+        }
+        Map<ByteBuffer, Long> latestByKey = new HashMap<>();
+        Map<Long, Long> latestByProducer = new HashMap<>();
+        for (Segment s : closedSegments) {
+            s.scan(r -> {
+                if (r.key() != null) latestByKey.put(ByteBuffer.wrap(r.key()), r.offset());
+                if (r.producerId() != 0) latestByProducer.put(r.producerId(), r.offset());
+            });
+        }
+        long recent = System.currentTimeMillis() - TOMBSTONE_RETENTION_MILLIS;
+        for (Segment s : closedSegments) { // do mais antigo ao mais novo
+            rewrite(s, r -> {
+                boolean isLatest = r.key() == null || latestByKey.get(ByteBuffer.wrap(r.key())) == r.offset();
+                boolean producerState = r.producerId() != 0 && r.timestamp() > recent
+                        && latestByProducer.get(r.producerId()) == r.offset();
+                boolean expiredTombstone = r.key() != null && r.isTombstone() && r.timestamp() <= recent;
+                return producerState || (isLatest && !expiredTombstone);
+            });
+        }
+        compactedUpTo = upTo;
+    }
+
+    private void rewrite(Segment old, Predicate<Record> keep) throws IOException {
+        Path temp = old.path().resolveSibling(old.path().getFileName() + ".compacting");
+        long[] dropped = {0};
+        long[] written = {0};
+        try (FileChannel out = FileChannel.open(temp, StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            old.scan(r -> {
+                if (!keep.test(r)) {
+                    dropped[0]++;
+                    return;
+                }
+                ByteBuffer bytes = ByteBuffer.wrap(r.serialize());
+                written[0] += bytes.remaining();
+                while (bytes.hasRemaining()) out.write(bytes);
+            });
+            out.force(true);
+        }
+        lock.lock();
+        try {
+            int i = segments.indexOf(old);
+            if (closed || dropped[0] == 0 || i < 0) {
+                Files.delete(temp);
+                return;
+            }
+            old.close(); // leituras em andamento recebem ClosedChannelException e repetem
+            if (written[0] == 0) {
+                Files.delete(temp);
+                Files.delete(old.path());
+                segments.remove(i);
+            } else {
+                try {
+                    Files.move(temp, old.path(), StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                } finally {
+                    // Se o rename falhar, reabre o original, que continua no lugar.
+                    segments.set(i, new Segment(dir, old.baseOffset(), config.indexInterval(), false, r -> {}));
+                }
             }
         } finally {
             lock.unlock();
