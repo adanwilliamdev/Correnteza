@@ -15,10 +15,12 @@ import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -32,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
@@ -45,6 +48,8 @@ public final class BrokerServer implements AutoCloseable {
     private static final long RESERVE_WAIT_MILLIS = 1_000;
     private static final int MAX_UNAUTHENTICATED_FRAME = 1024;
 
+    private static final System.Logger LOG = System.getLogger(BrokerServer.class.getName());
+
     private final BrokerConfig config;
     private final FileChannel lockChannel;
     private final TopicStore topics;
@@ -57,7 +62,11 @@ public final class BrokerServer implements AutoCloseable {
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService maintenance = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("retention").factory());
+    /** Derruba conexões que não leem a resposta no prazo. */
+    private final ScheduledThreadPoolExecutor watchdog = new ScheduledThreadPoolExecutor(1,
+            Thread.ofPlatform().daemon().name("watchdog").factory());
     private ServerSocket server;
+    private Thread acceptThread;
     private MetricsServer metricsServer;
     private volatile boolean running;
 
@@ -67,8 +76,14 @@ public final class BrokerServer implements AutoCloseable {
         this.lockChannel = lockDataDir(config);
         this.topics = new TopicStore(config.dataDir().resolve("topics"), config.log());
         this.offsets = new OffsetStore(config.dataDir().resolve("offsets"));
+        offsets.clamp((topic, partition) -> {
+            PartitionLog log = topics.log(topic, partition);
+            return log == null ? -1 : log.endOffset();
+        });
+        watchdog.setRemoveOnCancelPolicy(true);
         this.handler = new RequestHandler(topics, offsets,
-                new GroupCoordinator(config.sessionTimeoutMillis(), System::currentTimeMillis), metrics);
+                new GroupCoordinator(config.sessionTimeoutMillis(), System::currentTimeMillis), metrics,
+                config.maxInFlightBytes());
         this.connections = new Semaphore(config.maxConnections());
         this.inFlight = new Semaphore(config.maxInFlightBytes());
     }
@@ -102,10 +117,10 @@ public final class BrokerServer implements AutoCloseable {
             try {
                 topics.enforceRetention();
             } catch (IOException | RuntimeException e) {
-                System.err.println("Falha na retenção: " + e.getMessage());
+                LOG.log(System.Logger.Level.ERROR, "Falha na retenção", e);
             }
         }, 30, 30, TimeUnit.SECONDS);
-        Thread.ofPlatform().name("accept-loop").start(this::acceptLoop);
+        acceptThread = Thread.ofPlatform().name("accept-loop").start(this::acceptLoop);
     }
 
     public int port() {
@@ -127,7 +142,7 @@ public final class BrokerServer implements AutoCloseable {
                 sockets.add(s);
                 workers.execute(() -> serve(s));
             } catch (IOException | RuntimeException e) {
-                if (running) System.err.println("Erro no accept: " + e.getMessage());
+                if (running) LOG.log(System.Logger.Level.ERROR, "Erro no accept", e);
             }
         }
     }
@@ -149,21 +164,24 @@ public final class BrokerServer implements AutoCloseable {
             socket.setTcpNoDelay(true);
             boolean authenticated = config.token().isEmpty();
             while (running) {
+                socket.setSoTimeout(config.idleTimeoutMillis()); // entre requisições
                 int length = in.readInt();
+                long deadline = System.nanoTime()
+                        + TimeUnit.MILLISECONDS.toNanos(config.requestTimeoutMillis());
                 int limit = authenticated ? config.maxRequestBytes() : MAX_UNAUTHENTICATED_FRAME;
                 if (length < 1 || length > limit) {
                     writeError(out, ErrorCode.INVALID_REQUEST, "Tamanho de frame inválido: " + length);
                     return; // não há como ressincronizar o stream
                 }
                 if (!inFlight.tryAcquire(length, RESERVE_WAIT_MILLIS, TimeUnit.MILLISECONDS)) {
-                    in.skipNBytes(length);
+                    receive(socket, in, null, length, deadline);
                     writeError(out, ErrorCode.BACKPRESSURE, "Broker sobrecarregado; tente de novo");
                     continue;
                 }
                 byte[] frame;
                 try {
                     frame = new byte[length];
-                    in.readFully(frame);
+                    receive(socket, in, frame, length, deadline);
                 } catch (IOException | RuntimeException e) {
                     inFlight.release(length);
                     throw e;
@@ -180,7 +198,7 @@ public final class BrokerServer implements AutoCloseable {
                     inFlight.release(length); // cliente com token, broker sem autenticação
                     Framing.writeFrame(out, Commands.OK, new byte[0]);
                 } else {
-                    process(frame, out);
+                    process(socket, frame, out);
                 }
             }
         } catch (IOException e) {
@@ -190,6 +208,26 @@ public final class BrokerServer implements AutoCloseable {
         } finally {
             sockets.remove(socket);
             connections.release();
+        }
+    }
+
+    /**
+     * Lê {@code length} bytes até o prazo. O timeout do socket sozinho não basta: ele vale
+     * por leitura, e um cliente que manda um byte de vez em quando nunca o estoura.
+     * Com {@code target} nulo, os bytes são descartados.
+     */
+    private static void receive(Socket socket, DataInputStream in, byte[] target, int length,
+                                long deadline) throws IOException {
+        byte[] scratch = target == null ? new byte[8192] : null;
+        for (int read = 0; read < length; ) {
+            long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (left <= 0) throw new SocketTimeoutException("Prazo da requisição esgotado");
+            socket.setSoTimeout((int) Math.min(left, Integer.MAX_VALUE));
+            int n = target != null
+                    ? in.read(target, read, length - read)
+                    : in.read(scratch, 0, Math.min(scratch.length, length - read));
+            if (n < 0) throw new EOFException();
+            read += n;
         }
     }
 
@@ -205,14 +243,15 @@ public final class BrokerServer implements AutoCloseable {
         }
     }
 
-    /** Executa o comando, libera o orçamento e só então responde. */
-    private void process(byte[] frame, DataOutputStream out) throws IOException, InterruptedException {
+    /** Executa o comando, libera o orçamento do frame e só então responde. */
+    private void process(Socket socket, byte[] frame, DataOutputStream out) throws IOException, InterruptedException {
+        var reservation = new RequestHandler.Reservation();
         byte[] response = null;
         ErrorCode error = null;
         String message = null;
         try {
             var payload = new PayloadReader(ByteBuffer.wrap(frame, 1, frame.length - 1).slice());
-            response = handler.handle(frame[0], payload);
+            response = handler.handle(frame[0], payload, reservation);
         } catch (BrokerException e) {
             error = e.code();
             message = e.getMessage();
@@ -220,16 +259,27 @@ public final class BrokerServer implements AutoCloseable {
             error = ErrorCode.INVALID_REQUEST;
             message = e.getMessage();
         } catch (IOException | RuntimeException e) {
-            if (running) System.err.println("Erro interno: " + e);
+            if (running) LOG.log(System.Logger.Level.ERROR, "Erro interno", e);
             error = ErrorCode.INTERNAL;
             message = "Erro interno do broker";
         } finally {
             inFlight.release(frame.length);
         }
-        if (error == null) {
-            Framing.writeFrame(out, Commands.OK, response);
-        } else {
-            writeError(out, error, message);
+        var timeout = watchdog.schedule(() -> {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // já fechado
+            }
+        }, config.requestTimeoutMillis(), TimeUnit.MILLISECONDS);
+        try (reservation) {
+            if (error == null) {
+                Framing.writeFrame(out, Commands.OK, response);
+            } else {
+                writeError(out, error, message);
+            }
+        } finally {
+            timeout.cancel(false);
         }
     }
 
@@ -306,11 +356,20 @@ public final class BrokerServer implements AutoCloseable {
         running = false;
         maintenance.shutdownNow();
         if (server != null) server.close();
+        // A porta só é liberada de fato quando o accept termina.
+        if (acceptThread != null) {
+            try {
+                acceptThread.join(5_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
         if (metricsServer != null) metricsServer.close();
         for (Socket s : sockets) s.close();
         // Fechar os logs acorda os long polls; depois esperamos os workers saírem.
         topics.close();
         workers.close();
+        watchdog.shutdownNow();
         lockChannel.close();
     }
 }
