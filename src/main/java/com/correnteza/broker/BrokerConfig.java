@@ -10,17 +10,30 @@ import java.util.Map;
  * @param metricsPort      porta HTTP de /health e /metrics (0 = sistema, -1 = desligado)
  * @param maxRequestBytes  maior frame aceito de um cliente
  * @param maxInFlightBytes soma máxima dos frames sendo processados ao mesmo tempo
+ * @param requestTimeoutMillis prazo total para receber um frame e para enviar a resposta
  * @param token            exigido de clientes e do painel; vazio desliga a autenticação
  */
 public record BrokerConfig(String host, int port, int metricsPort, Path dataDir,
                            int maxConnections, int maxRequestBytes, int maxInFlightBytes,
                            long sessionTimeoutMillis, int idleTimeoutMillis, LogConfig log,
-                           String token) {
+                           String token, int requestTimeoutMillis) {
 
     public BrokerConfig {
+        if (requestTimeoutMillis <= 0) {
+            throw new IllegalArgumentException("requestTimeoutMillis deve ser positivo");
+        }
         if (maxRequestBytes > maxInFlightBytes) {
             throw new IllegalArgumentException("maxRequestBytes não pode passar de maxInFlightBytes");
         }
+    }
+
+    private static final int DEFAULT_REQUEST_TIMEOUT = 30_000;
+
+    public BrokerConfig(String host, int port, int metricsPort, Path dataDir,
+                        int maxConnections, int maxRequestBytes, int maxInFlightBytes,
+                        long sessionTimeoutMillis, int idleTimeoutMillis, LogConfig log, String token) {
+        this(host, port, metricsPort, dataDir, maxConnections, maxRequestBytes, maxInFlightBytes,
+                sessionTimeoutMillis, idleTimeoutMillis, log, token, DEFAULT_REQUEST_TIMEOUT);
     }
 
     /** Padrões locais. Sem autenticação, por isso escuta só em 127.0.0.1. */
@@ -47,7 +60,8 @@ public record BrokerConfig(String host, int port, int metricsPort, Path dataDir,
                         l.indexInterval(),
                         number(env, "CORRENTEZA_RETENTION_MS", l.retentionMillis()),
                         number(env, "CORRENTEZA_RETENTION_BYTES", l.retentionBytes())),
-                env.getOrDefault("CORRENTEZA_TOKEN", ""));
+                env.getOrDefault("CORRENTEZA_TOKEN", ""),
+                (int) number(env, "CORRENTEZA_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT));
     }
 
     private static long number(Map<String, String> env, String name, long fallback) {
