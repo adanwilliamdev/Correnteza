@@ -30,6 +30,7 @@ final class RequestHandler {
     private final GroupCoordinator groups;
     private final Metrics metrics;
     private final Semaphore responseBudget;
+    private final boolean follower;
     private final int responseBudgetTotal;
 
     /** Bytes do orçamento presos a uma requisição; liberados depois que a resposta é enviada. */
@@ -46,7 +47,8 @@ final class RequestHandler {
     }
 
     RequestHandler(TopicStore topics, OffsetStore offsets, GroupCoordinator groups, Metrics metrics,
-                   int responseBudgetBytes) {
+                   int responseBudgetBytes, boolean follower) {
+        this.follower = follower;
         this.topics = topics;
         this.offsets = offsets;
         this.groups = groups;
@@ -56,7 +58,12 @@ final class RequestHandler {
     }
 
     byte[] handle(byte cmd, PayloadReader in, Reservation reservation) throws IOException, InterruptedException {
+        if (follower && cmd != Commands.FETCH && cmd != Commands.FETCH_OFFSET
+                && cmd != Commands.LIST_TOPICS && cmd != Commands.GROUP_OFFSETS) {
+            throw new BrokerException(ErrorCode.NOT_LEADER, "Este broker é um seguidor (somente leitura)");
+        }
         return switch (cmd) {
+            case Commands.GROUP_OFFSETS -> groupOffsets();
             case Commands.PRODUCE -> produce(in);
             case Commands.INIT_PRODUCER -> new PayloadWriter()
                     .putLong(ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE)).toByteArray();
@@ -171,6 +178,16 @@ final class RequestHandler {
     private byte[] createTopic(PayloadReader in) throws IOException {
         topics.create(in.getString(), in.getInt());
         return new byte[0];
+    }
+
+    private byte[] groupOffsets() {
+        var groups = offsets.snapshot();
+        PayloadWriter out = new PayloadWriter().putInt(groups.size());
+        groups.forEach((group, entries) -> {
+            out.putString(group).putInt(entries.size());
+            entries.forEach((key, offset) -> out.putString(key).putLong(offset));
+        });
+        return out.toByteArray();
     }
 
     private byte[] listTopics() {
