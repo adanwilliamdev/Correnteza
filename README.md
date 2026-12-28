@@ -116,11 +116,20 @@ tem e devolve o offset original. O estado é reconstruído do próprio log após
 
 A garantia vale para as retentativas de uma mesma instância de `Producer`, por partição.
 
+### Recuperação
+
+Um registro inválido no último segmento faz o trecho final ser movido para um arquivo `.corrupt-*`
+(apague-o manualmente depois de analisar). Em um segmento já fechado, o broker se recusa a iniciar.
+Offsets confirmados além do fim do log são ajustados na inicialização.
+
 ### Consumer groups
 
 Cada entrada ou saída de membro cria uma nova **geração** e redistribui as partições. Um consumidor
 que ficou para trás não consegue confirmar offsets com a geração antiga. A entrega é
 **pelo menos uma vez**, então o processamento deve ser idempotente.
+
+O `GroupConsumer` envia heartbeats em uma thread própria (usa uma segunda conexão) e sai de cena se o
+`poll` ficar 5 minutos sem avançar.
 
 ## Desempenho
 
@@ -152,6 +161,7 @@ cr bench 100000 100 1 32    # mensagens, bytes, lote, produtores
 | `CORRENTEZA_SEGMENT_BYTES` | 64 MiB |
 | `CORRENTEZA_RETENTION_MS` / `CORRENTEZA_RETENTION_BYTES` | 24 h / 512 MiB por partição (`0` = sem limite) |
 | `CORRENTEZA_SESSION_TIMEOUT_MS` | `10000` |
+| `CORRENTEZA_REQUEST_TIMEOUT_MS` | `30000` (receber um frame e enviar a resposta) |
 
 Com token, o painel pede usuário e senha: o usuário é qualquer um e a senha é o token.
 
