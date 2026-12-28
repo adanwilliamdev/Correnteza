@@ -31,6 +31,7 @@ final class Segment implements AutoCloseable {
     private final ConcurrentNavigableMap<Long, Long> index = new ConcurrentSkipListMap<>();
     private long nextOffset;
     private long size;
+    private long count;
     private long lastAppendMillis;
 
     Segment(Path dir, long baseOffset, int indexInterval, boolean last, Consumer<Record> onRecover)
@@ -152,8 +153,25 @@ final class Segment implements AutoCloseable {
     }
 
     private void indexIfNeeded(long offset, long position) {
-        if ((offset - baseOffset) % indexInterval == 0) index.put(offset, position);
+        // Conta registros, não offsets: a compactação e a replicação deixam lacunas.
+        if (count++ % indexInterval == 0) index.put(offset, position);
     }
+
+    /** Visita os registros de um segmento fechado (imutável). */
+    void scan(RecordVisitor visitor) throws IOException {
+        for (long position = 0; position < size; ) {
+            Record r = readAt(position, size);
+            if (r == null) throw new IOException("Registro corrompido em " + path + " @" + position);
+            visitor.visit(r);
+            position += r.serializedSize();
+        }
+    }
+
+    interface RecordVisitor {
+        void visit(Record record) throws IOException;
+    }
+
+    Path path() { return path; }
 
     void flush() throws IOException {
         channel.force(true);
