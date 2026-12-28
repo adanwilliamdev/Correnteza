@@ -43,12 +43,12 @@ public final class PartitionLog implements AutoCloseable {
                     .sorted()
                     .toList();
         }
-        for (long base : bases) segments.add(openSegment(base));
-        if (segments.isEmpty()) segments.add(openSegment(0));
+        for (long base : bases) segments.add(openSegment(base, base == bases.getLast()));
+        if (segments.isEmpty()) segments.add(openSegment(0, true));
     }
 
-    private Segment openSegment(long baseOffset) throws IOException {
-        return new Segment(dir, baseOffset, config.indexInterval(), producers::track);
+    private Segment openSegment(long baseOffset, boolean last) throws IOException {
+        return new Segment(dir, baseOffset, config.indexInterval(), last, producers::track);
     }
 
     /** Grava um lote sem idempotência. */
@@ -136,20 +136,39 @@ public final class PartitionLog implements AutoCloseable {
      * a leitura começa no mais antigo disponível.
      */
     public List<Record> read(long startOffset, int maxBytes) throws IOException {
-        lock.lock();
-        try {
-            ensureOpen();
-            List<Record> out = new ArrayList<>();
-            int remaining = maxBytes;
-            for (Segment s : segments) {
-                if (s.nextOffset() <= startOffset) continue;
-                remaining = s.read(startOffset, remaining, out);
-                if (remaining <= 0) break;
+        while (true) {
+            // Sob o lock só se tira um retrato; o disco é lido fora dele, sem travar produtores.
+            List<View> views = new ArrayList<>();
+            lock.lock();
+            try {
+                ensureOpen();
+                for (Segment s : segments) {
+                    if (s.nextOffset() > startOffset) views.add(new View(s, s.size()));
+                }
+            } finally {
+                lock.unlock();
             }
-            return out;
-        } finally {
-            lock.unlock();
+            try {
+                List<Record> out = new ArrayList<>();
+                int remaining = maxBytes;
+                for (View v : views) {
+                    remaining = v.segment().read(startOffset, remaining, v.size(), out);
+                    if (remaining <= 0) break;
+                }
+                return out;
+            } catch (ClosedChannelException e) {
+                // A retenção apagou um segmento durante a leitura (ou o log foi fechado):
+                // tira um novo retrato; ensureOpen() encerra o laço se o log fechou.
+                if (Thread.currentThread().isInterrupted()) throw e;
+            }
         }
+    }
+
+    private record View(Segment segment, long size) {}
+
+    /** Garante em disco todos os registros anteriores a {@code endOffset}. */
+    public void sync(long endOffset) throws IOException {
+        if (endOffset > 0) awaitDurable(endOffset - 1);
     }
 
     /** Espera até existir um registro em {@code offset} ou o prazo acabar (long polling). */
@@ -190,7 +209,7 @@ public final class PartitionLog implements AutoCloseable {
     private void roll() throws IOException {
         Segment old = active();
         old.flush();
-        segments.add(openSegment(old.nextOffset()));
+        segments.add(openSegment(old.nextOffset(), true));
     }
 
     private Segment active() {
