@@ -8,7 +8,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.function.Consumer;
 
 /**
@@ -25,12 +26,14 @@ final class Segment implements AutoCloseable {
     private final Path path;
     private final FileChannel channel;
     private final int indexInterval;
-    private final TreeMap<Long, Long> index = new TreeMap<>();
+    private static final System.Logger LOG = System.getLogger(Segment.class.getName());
+    /** Concorrente: é consultado por leituras que não seguram o lock da partição. */
+    private final ConcurrentNavigableMap<Long, Long> index = new ConcurrentSkipListMap<>();
     private long nextOffset;
     private long size;
     private long lastAppendMillis;
 
-    Segment(Path dir, long baseOffset, int indexInterval, Consumer<Record> onRecover)
+    Segment(Path dir, long baseOffset, int indexInterval, boolean last, Consumer<Record> onRecover)
             throws IOException {
         this.baseOffset = baseOffset;
         this.indexInterval = indexInterval;
@@ -41,11 +44,21 @@ final class Segment implements AutoCloseable {
         this.channel = FileChannel.open(path,
                 StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
         this.nextOffset = baseOffset;
-        recover(onRecover);
+        try {
+            recover(last, onRecover);
+        } catch (IOException e) {
+            channel.close();
+            throw e;
+        }
     }
 
-    /** Valida o arquivo do início ao fim e trunca no primeiro registro inválido. */
-    private void recover(Consumer<Record> onRecover) throws IOException {
+    /**
+     * Valida o arquivo do início ao fim. No último segmento, o trecho a partir do primeiro
+     * registro inválido é copiado para um arquivo {@code .corrupt-*} e removido do log.
+     * Um segmento já fechado passou por fsync, então um erro nele é corrupção de verdade:
+     * o arquivo não é alterado e a abertura falha.
+     */
+    private void recover(boolean last, Consumer<Record> onRecover) throws IOException {
         long fileSize = channel.size();
         Record r;
         while (size < fileSize && (r = readAt(size, fileSize)) != null) {
@@ -55,6 +68,23 @@ final class Segment implements AutoCloseable {
             size += r.serializedSize();
         }
         if (size < fileSize) {
+            if (!last) {
+                throw new IOException("Segmento fechado corrompido em " + path + " @" + size
+                        + "; restaure ou remova o arquivo antes de iniciar");
+            }
+            Path backup = path.resolveSibling(
+                    path.getFileName() + ".corrupt-" + System.currentTimeMillis() + "-" + size);
+            try (FileChannel copy = FileChannel.open(backup,
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                for (long at = size; at < fileSize; ) {
+                    long n = channel.transferTo(at, fileSize - at, copy);
+                    if (n <= 0) throw new IOException("Não foi possível copiar o fim de " + path);
+                    at += n;
+                }
+                copy.force(true);
+            }
+            LOG.log(System.Logger.Level.WARNING, "Registro inválido em " + path + " @" + size + ": "
+                    + (fileSize - size) + " bytes movidos para " + backup);
             channel.truncate(size);
             channel.force(true);
         }
@@ -84,11 +114,11 @@ final class Segment implements AutoCloseable {
      *
      * @return os bytes que ainda cabem, ou -1 se o limite foi atingido
      */
-    int read(long startOffset, int remaining, List<Record> out) throws IOException {
+    int read(long startOffset, int remaining, long limit, List<Record> out) throws IOException {
         Map.Entry<Long, Long> floor = index.floorEntry(startOffset);
         long position = floor == null ? 0 : floor.getValue();
-        while (position < size) {
-            Record r = readAt(position, size);
+        while (position < limit) {
+            Record r = readAt(position, limit);
             if (r == null) throw new IOException("Registro corrompido em " + path + " @" + position);
             int length = r.serializedSize();
             position += length;
