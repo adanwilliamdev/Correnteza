@@ -4,6 +4,10 @@ import com.correnteza.storage.LogConfig;
 
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Set;
+import java.io.IOException;
+import javax.net.ssl.SSLContext;
+import com.correnteza.protocol.Tls;
 
 /**
  * @param port             porta TCP (0 = escolhida pelo sistema)
@@ -16,7 +20,11 @@ import java.util.Map;
 public record BrokerConfig(String host, int port, int metricsPort, Path dataDir,
                            int maxConnections, int maxRequestBytes, int maxInFlightBytes,
                            long sessionTimeoutMillis, int idleTimeoutMillis, LogConfig log,
-                           String token, int requestTimeoutMillis) {
+                           String token, int requestTimeoutMillis,
+                           SSLContext tls, Replica replica, Set<String> compactedTopics) {
+
+    /** Líder a copiar; com isso o broker é um seguidor somente leitura. */
+    public record Replica(String host, int port, SSLContext tls) {}
 
     public BrokerConfig {
         if (requestTimeoutMillis <= 0) {
@@ -36,6 +44,55 @@ public record BrokerConfig(String host, int port, int metricsPort, Path dataDir,
                 sessionTimeoutMillis, idleTimeoutMillis, log, token, DEFAULT_REQUEST_TIMEOUT);
     }
 
+    public BrokerConfig(String host, int port, int metricsPort, Path dataDir,
+                        int maxConnections, int maxRequestBytes, int maxInFlightBytes,
+                        long sessionTimeoutMillis, int idleTimeoutMillis, LogConfig log, String token,
+                        int requestTimeoutMillis) {
+        this(host, port, metricsPort, dataDir, maxConnections, maxRequestBytes, maxInFlightBytes,
+                sessionTimeoutMillis, idleTimeoutMillis, log, token, requestTimeoutMillis,
+                null, null, Set.of());
+    }
+
+    public BrokerConfig withTls(SSLContext context) {
+        return copy(context, replica, compactedTopics);
+    }
+
+    public BrokerConfig withReplica(Replica leader) {
+        return copy(tls, leader, compactedTopics);
+    }
+
+    public BrokerConfig withCompactedTopics(Set<String> topics) {
+        return copy(tls, replica, Set.copyOf(topics));
+    }
+
+    private BrokerConfig copy(SSLContext context, Replica leader, Set<String> compacted) {
+        return new BrokerConfig(host, port, metricsPort, dataDir, maxConnections, maxRequestBytes,
+                maxInFlightBytes, sessionTimeoutMillis, idleTimeoutMillis, log, token,
+                requestTimeoutMillis, context, leader, compacted);
+    }
+
+    private static BrokerConfig extras(BrokerConfig config, Map<String, String> env) {
+        try {
+            String keyStore = env.getOrDefault("CORRENTEZA_TLS_KEYSTORE", "");
+            if (!keyStore.isEmpty()) {
+                config = config.withTls(Tls.server(Path.of(keyStore),
+                        env.getOrDefault("CORRENTEZA_TLS_KEYSTORE_PASSWORD", "")));
+            }
+            String leader = env.getOrDefault("CORRENTEZA_REPLICA_OF", "");
+            if (!leader.isEmpty()) {
+                int colon = leader.lastIndexOf(':');
+                if (colon < 1) throw new IllegalArgumentException("CORRENTEZA_REPLICA_OF: use host:porta");
+                config = config.withReplica(new Replica(leader.substring(0, colon),
+                        Integer.parseInt(leader.substring(colon + 1)), Tls.clientFromEnv(env)));
+            }
+        } catch (IOException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+        String compacted = env.getOrDefault("CORRENTEZA_COMPACTED_TOPICS", "");
+        return compacted.isBlank() ? config
+                : config.withCompactedTopics(Set.of(compacted.trim().split("\\s*,\\s*")));
+    }
+
     /** Padrões locais. Sem autenticação, por isso escuta só em 127.0.0.1. */
     public static BrokerConfig defaults(Path dataDir) {
         return new BrokerConfig("127.0.0.1", 9092, 9093, dataDir,
@@ -45,7 +102,7 @@ public record BrokerConfig(String host, int port, int metricsPort, Path dataDir,
     public static BrokerConfig fromEnv(Map<String, String> env) {
         BrokerConfig d = defaults(Path.of(env.getOrDefault("CORRENTEZA_DATA_DIR", "correnteza-data")));
         LogConfig l = d.log();
-        return new BrokerConfig(
+        return extras(new BrokerConfig(
                 env.getOrDefault("CORRENTEZA_HOST", d.host()),
                 (int) number(env, "CORRENTEZA_PORT", d.port()),
                 (int) number(env, "CORRENTEZA_METRICS_PORT", d.metricsPort()),
@@ -61,7 +118,7 @@ public record BrokerConfig(String host, int port, int metricsPort, Path dataDir,
                         number(env, "CORRENTEZA_RETENTION_MS", l.retentionMillis()),
                         number(env, "CORRENTEZA_RETENTION_BYTES", l.retentionBytes())),
                 env.getOrDefault("CORRENTEZA_TOKEN", ""),
-                (int) number(env, "CORRENTEZA_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT));
+                (int) number(env, "CORRENTEZA_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT)), env);
     }
 
     private static long number(Map<String, String> env, String name, long fallback) {
