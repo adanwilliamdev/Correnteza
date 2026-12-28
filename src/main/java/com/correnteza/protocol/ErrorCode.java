@@ -8,7 +8,8 @@ public enum ErrorCode {
     REBALANCE_REQUIRED,
     INTERNAL,
     UNAUTHORIZED,
-    OUT_OF_ORDER_SEQUENCE;
+    OUT_OF_ORDER_SEQUENCE,
+    NOT_LEADER;
 
     public static ErrorCode fromWire(int code) {
         return code >= 0 && code < values().length ? values()[code] : INTERNAL;
