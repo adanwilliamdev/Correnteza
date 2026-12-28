@@ -16,7 +16,9 @@ import com.correnteza.storage.TopicStore;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 
 /** Executa um comando e devolve o payload da resposta. Não conhece sockets. */
 final class RequestHandler {
@@ -27,20 +29,38 @@ final class RequestHandler {
     private final OffsetStore offsets;
     private final GroupCoordinator groups;
     private final Metrics metrics;
+    private final Semaphore responseBudget;
+    private final int responseBudgetTotal;
 
-    RequestHandler(TopicStore topics, OffsetStore offsets, GroupCoordinator groups, Metrics metrics) {
+    /** Bytes do orçamento presos a uma requisição; liberados depois que a resposta é enviada. */
+    static final class Reservation implements AutoCloseable {
+        private Semaphore budget;
+        private int bytes;
+
+        @Override
+        public void close() {
+            if (budget != null) budget.release(bytes);
+            budget = null;
+            bytes = 0;
+        }
+    }
+
+    RequestHandler(TopicStore topics, OffsetStore offsets, GroupCoordinator groups, Metrics metrics,
+                   int responseBudgetBytes) {
         this.topics = topics;
         this.offsets = offsets;
         this.groups = groups;
         this.metrics = metrics;
+        this.responseBudget = new Semaphore(responseBudgetBytes);
+        this.responseBudgetTotal = responseBudgetBytes;
     }
 
-    byte[] handle(byte cmd, PayloadReader in) throws IOException, InterruptedException {
+    byte[] handle(byte cmd, PayloadReader in, Reservation reservation) throws IOException, InterruptedException {
         return switch (cmd) {
             case Commands.PRODUCE -> produce(in);
             case Commands.INIT_PRODUCER -> new PayloadWriter()
                     .putLong(ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE)).toByteArray();
-            case Commands.FETCH -> fetch(in);
+            case Commands.FETCH -> fetch(in, reservation);
             case Commands.COMMIT_OFFSET -> commit(in);
             case Commands.FETCH_OFFSET -> fetchOffset(in);
             case Commands.CREATE_TOPIC -> createTopic(in);
@@ -87,7 +107,7 @@ final class RequestHandler {
                 .putLong(result.firstOffset()).putLong(result.lastOffset()).toByteArray();
     }
 
-    private byte[] fetch(PayloadReader in) throws IOException, InterruptedException {
+    private byte[] fetch(PayloadReader in, Reservation reservation) throws IOException, InterruptedException {
         String topic = in.getString();
         int partition = in.getInt();
         long offset = in.getLong();
@@ -98,11 +118,25 @@ final class RequestHandler {
         }
         PartitionLog log = log(topic, partition);
         if (maxWait > 0) log.awaitOffset(offset, Math.min(maxWait, MAX_WAIT_MILLIS));
-        List<Record> records = log.read(offset, Math.min(maxBytes, MAX_FETCH_BYTES));
+        int limit = Math.min(Math.min(maxBytes, MAX_FETCH_BYTES), responseBudgetTotal);
+        reserve(reservation, limit); // depois do long poll, para a espera não prender orçamento
+        List<Record> records = log.read(offset, limit);
+        // Um único registro maior que o limite é sempre devolvido: conta o excedente.
+        long actual = records.stream().mapToLong(Record::serializedSize).sum();
+        if (actual > limit) reserve(reservation, (int) Math.min(actual, responseBudgetTotal) - limit);
         metrics.recordsFetched.add(records.size());
         PayloadWriter out = new PayloadWriter().putLong(log.endOffset()).putInt(records.size());
         for (Record r : records) out.putBytes(r.serialize());
         return out.toByteArray();
+    }
+
+    private void reserve(Reservation r, int bytes) throws BrokerException, InterruptedException {
+        if (bytes <= 0) return;
+        if (!responseBudget.tryAcquire(bytes, 1, TimeUnit.SECONDS)) {
+            throw new BrokerException(ErrorCode.BACKPRESSURE, "Broker sobrecarregado; tente de novo");
+        }
+        r.budget = responseBudget;
+        r.bytes += bytes;
     }
 
     private byte[] commit(PayloadReader in) throws IOException {
@@ -121,6 +155,7 @@ final class RequestHandler {
             throw new BrokerException(ErrorCode.REBALANCE_REQUIRED,
                     "A partição não pertence mais a este membro");
         }
+        log.sync(offset); // um offset confirmado nunca pode passar do que está em disco
         offsets.commit(group, topic, partition, offset);
         return new byte[0];
     }
