@@ -21,6 +21,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import javax.net.ssl.SSLSocket;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -67,6 +68,7 @@ public final class BrokerServer implements AutoCloseable {
             Thread.ofPlatform().daemon().name("watchdog").factory());
     private ServerSocket server;
     private Thread acceptThread;
+    private Replicator replicator;
     private MetricsServer metricsServer;
     private volatile boolean running;
 
@@ -74,7 +76,8 @@ public final class BrokerServer implements AutoCloseable {
         this.config = config;
         Files.createDirectories(config.dataDir());
         this.lockChannel = lockDataDir(config);
-        this.topics = new TopicStore(config.dataDir().resolve("topics"), config.log());
+        this.topics = new TopicStore(config.dataDir().resolve("topics"), config.log(),
+                config.compactedTopics());
         this.offsets = new OffsetStore(config.dataDir().resolve("offsets"));
         offsets.clamp((topic, partition) -> {
             PartitionLog log = topics.log(topic, partition);
@@ -83,7 +86,7 @@ public final class BrokerServer implements AutoCloseable {
         watchdog.setRemoveOnCancelPolicy(true);
         this.handler = new RequestHandler(topics, offsets,
                 new GroupCoordinator(config.sessionTimeoutMillis(), System::currentTimeMillis), metrics,
-                config.maxInFlightBytes());
+                config.maxInFlightBytes(), config.replica() != null);
         this.connections = new Semaphore(config.maxConnections());
         this.inFlight = new Semaphore(config.maxInFlightBytes());
     }
@@ -109,7 +112,7 @@ public final class BrokerServer implements AutoCloseable {
         server = new ServerSocket();
         server.bind(new InetSocketAddress(config.host(), config.port()));
         if (config.metricsPort() >= 0) {
-            metricsServer = new MetricsServer(config.host(), config.metricsPort(), config.token(),
+            metricsServer = new MetricsServer(config.host(), config.metricsPort(), config.token(), config.tls(),
                     this::renderMetrics, this::renderStatus);
         }
         running = true;
@@ -118,6 +121,16 @@ public final class BrokerServer implements AutoCloseable {
                 topics.enforceRetention();
             } catch (IOException | RuntimeException e) {
                 LOG.log(System.Logger.Level.ERROR, "Falha na retenção", e);
+            }
+        }, 30, 30, TimeUnit.SECONDS);
+        if (config.replica() != null) {
+            replicator = new Replicator(config.replica(), config.token(), topics, offsets);
+        }
+        maintenance.scheduleWithFixedDelay(() -> {
+            try {
+                topics.compact();
+            } catch (IOException | RuntimeException e) {
+                LOG.log(System.Logger.Level.ERROR, "Falha na compactação", e);
             }
         }, 30, 30, TimeUnit.SECONDS);
         acceptThread = Thread.ofPlatform().name("accept-loop").start(this::acceptLoop);
@@ -149,6 +162,15 @@ public final class BrokerServer implements AutoCloseable {
 
     private void reject(Socket s) {
         metrics.rejectedConnections.increment();
+        if (config.tls() != null) {
+            // Responder exigiria um handshake, que travaria a thread de accept.
+            try {
+                s.close();
+            } catch (IOException ignored) {
+                // o cliente já foi embora
+            }
+            return;
+        }
         try (s; var out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()))) {
             writeError(out, ErrorCode.BACKPRESSURE, "Limite de conexões atingido");
         } catch (IOException ignored) {
@@ -156,8 +178,18 @@ public final class BrokerServer implements AutoCloseable {
         }
     }
 
-    private void serve(Socket socket) {
-        try (socket;
+    /** O socket original é o que o watchdog e o close() derrubam, mesmo com TLS por cima. */
+    private Socket secure(Socket raw) throws IOException {
+        if (config.tls() == null) return raw;
+        raw.setSoTimeout(config.requestTimeoutMillis()); // prazo do handshake
+        SSLSocket tls = (SSLSocket) config.tls().getSocketFactory().createSocket(raw, null, true);
+        tls.startHandshake();
+        return tls;
+    }
+
+    private void serve(Socket raw) {
+        try (raw;
+             var socket = secure(raw);
              var in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
              var out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()))) {
             socket.setSoTimeout(config.idleTimeoutMillis());
@@ -198,7 +230,7 @@ public final class BrokerServer implements AutoCloseable {
                     inFlight.release(length); // cliente com token, broker sem autenticação
                     Framing.writeFrame(out, Commands.OK, new byte[0]);
                 } else {
-                    process(socket, frame, out);
+                    process(raw, frame, out);
                 }
             }
         } catch (IOException e) {
@@ -206,7 +238,7 @@ public final class BrokerServer implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
-            sockets.remove(socket);
+            sockets.remove(raw);
             connections.release();
         }
     }
@@ -355,6 +387,7 @@ public final class BrokerServer implements AutoCloseable {
     public void close() throws IOException {
         running = false;
         maintenance.shutdownNow();
+        if (replicator != null) replicator.close();
         if (server != null) server.close();
         // A porta só é liberada de fato quando o accept termina.
         if (acceptThread != null) {
