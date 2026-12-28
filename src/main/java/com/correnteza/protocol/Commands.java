@@ -14,6 +14,7 @@ public final class Commands {
     public static final byte LEAVE_GROUP = 0x09;
     public static final byte INIT_PRODUCER = 0x0A;
     public static final byte AUTH = 0x0B;
+    public static final byte GROUP_OFFSETS = 0x0C;
     public static final byte ERROR = 0x7F;
 
     private Commands() {}
