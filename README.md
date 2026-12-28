@@ -154,6 +154,9 @@ cr bench 100000 100 1 32    # mensagens, bytes, lote, produtores
 | `CORRENTEZA_HOST` | `127.0.0.1` |
 | `CORRENTEZA_PORT` / `CORRENTEZA_METRICS_PORT` | `9092` / `9093` (`-1` desliga o HTTP) |
 | `CORRENTEZA_TOKEN` | vazio (sem autenticação) |
+| `CORRENTEZA_TLS_KEYSTORE` / `_PASSWORD` | vazio (sem TLS); arquivo PKCS12 do broker |
+| `CORRENTEZA_COMPACTED_TOPICS` | vazio; nomes separados por vírgula |
+| `CORRENTEZA_REPLICA_OF` | vazio; `host:porta` do líder |
 | `CORRENTEZA_DATA_DIR` | `correnteza-data` |
 | `CORRENTEZA_MAX_CONNECTIONS` | `1024` |
 | `CORRENTEZA_MAX_REQUEST_BYTES` | 8 MiB |
@@ -191,17 +194,48 @@ Frame: `[tamanho:int32][código:byte][payload]`, em big-endian. `string` e `byte
 | `09` | LEAVE_GROUP | grupo, topico, membro | vazio |
 | `0A` | INIT_PRODUCER | vazio | producerId:i64 |
 | `0B` | AUTH | token | vazio |
+| `0C` | GROUP_OFFSETS | vazio | n:i32, n × (grupo, m:i32, m × (topico:particao, offset:i64)) |
 
 Erros: `0` requisição inválida, `1` tópico desconhecido, `2` backpressure, `3` membro desconhecido,
-`4` rebalanceamento necessário, `5` erro interno, `6` não autorizado, `7` sequência fora de ordem.
+`4` rebalanceamento necessário, `5` erro interno, `6` não autorizado, `7` sequência fora de ordem, `8` broker não é o líder.
 
 Registro:
 `[crc32:4][magic:1][flags:1][timestamp:8][offset:8][producerId:8][sequence:4][keyLen:4][key][valLen:4][val]`
 
+## TLS
+
+```bash
+keytool -genkeypair -alias broker -keyalg EC -validity 365 -storetype PKCS12 \
+  -keystore broker.p12 -storepass troque-esta-senha -ext SAN=dns:localhost,ip:127.0.0.1
+keytool -exportcert -alias broker -keystore broker.p12 -storepass troque-esta-senha -rfc -file broker.crt
+keytool -importcert -noprompt -alias broker -file broker.crt -storetype PKCS12 \
+  -keystore trust.p12 -storepass troque-esta-senha
+```
+
+No broker, defina `CORRENTEZA_TLS_KEYSTORE=broker.p12` e `CORRENTEZA_TLS_KEYSTORE_PASSWORD`. Nos clientes,
+`CORRENTEZA_TLS_TRUSTSTORE=trust.p12` e `CORRENTEZA_TLS_TRUSTSTORE_PASSWORD` (ou `CORRENTEZA_TLS=true` para um
+certificado de autoridade pública). Vale para a porta do broker e para o painel (HTTPS).
+
+## Compactação
+
+Tópicos em `CORRENTEZA_COMPACTED_TOPICS` guardam o valor mais recente de cada chave e não sofrem retenção
+por idade ou tamanho. Só segmentos fechados são compactados, a cada 30 s. Enviar `value` nulo apaga a chave
+(o tombstone fica por 24 h). O mapa de chaves é montado em memória.
+
+## Replicação
+
+```bash
+CORRENTEZA_REPLICA_OF=lider:9092 CORRENTEZA_DATA_DIR=copia java -jar target/correnteza.jar server
+```
+
+O seguidor copia tópicos, registros e offsets, e aceita apenas leituras. Use no seguidor o mesmo token e a
+mesma lista de tópicos compactados do líder. A replicação é **assíncrona** e **não há failover automático**:
+para promover o seguidor, pare o líder, reinicie o seguidor sem `CORRENTEZA_REPLICA_OF` e aponte os clientes
+para ele. O antigo líder só pode voltar como seguidor com o diretório de dados vazio.
+
 ## Limites conhecidos
 
-- **Um único nó, sem replicação.** Perder o disco é perder os dados.
-- **Sem TLS.** O token trafega em texto puro; não exponha em rede pública.
+- **Sem failover automático nem confirmação pelo seguidor.** Uma falha do líder pode perder o que ainda não foi copiado.
 - Um lote não é uma transação: uma queda pode deixar só o começo dele (o reenvio do `Producer` completa).
 - Índice e estado dos produtores são reconstruídos lendo o log, então o início fica mais lento com muitos dados.
 - O fsync cobre o conteúdo dos arquivos, não a entrada de diretório de segmentos recém-criados.
@@ -209,6 +243,8 @@ Registro:
 
 ## Próximos passos
 
-- [ ] Replicação líder/seguidor
-- [ ] TLS
-- [ ] Compactação por chave
+- [ ] Eleição de líder e `acks` que espere o seguidor
+
+## Licença
+
+[Apache 2.0](LICENSE)
