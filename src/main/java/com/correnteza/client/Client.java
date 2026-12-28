@@ -30,9 +30,13 @@ public final class Client implements AutoCloseable {
     public record FetchResult(long endOffset, List<Record> records) {}
     public record Membership(String memberId, int generation, List<Integer> partitions) {}
 
-    private final Socket socket = new Socket();
-    private final DataInputStream in;
-    private final DataOutputStream out;
+    private final String host;
+    private final int port;
+    private final String token;
+    private Socket socket;
+    private DataInputStream in;
+    private DataOutputStream out;
+    private boolean closed;
 
     public Client(String host, int port) throws IOException {
         this(host, port, "");
@@ -40,18 +44,31 @@ public final class Client implements AutoCloseable {
 
     /** @param token o mesmo de CORRENTEZA_TOKEN no broker; vazio se não houver */
     public Client(String host, int port, String token) throws IOException {
-        socket.connect(new InetSocketAddress(host, port), 5_000);
-        socket.setSoTimeout(60_000);
-        socket.setTcpNoDelay(true);
-        in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
-        out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-        if (!token.isEmpty()) {
-            try {
-                call(Commands.AUTH, new PayloadWriter().putString(token));
-            } catch (IOException e) {
-                socket.close();
-                throw e;
-            }
+        this.host = host;
+        this.port = port;
+        this.token = token;
+        connect();
+    }
+
+    /** Abre outra conexão com o mesmo broker e token. */
+    Client duplicate() throws IOException {
+        return new Client(host, port, token);
+    }
+
+    private void connect() throws IOException {
+        Socket s = new Socket();
+        try {
+            s.connect(new InetSocketAddress(host, port), 5_000);
+            s.setSoTimeout(60_000);
+            s.setTcpNoDelay(true);
+            in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+            out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
+            socket = s;
+            if (!token.isEmpty()) exchange(Commands.AUTH, new PayloadWriter().putString(token));
+        } catch (IOException e) {
+            socket = null;
+            s.close();
+            throw e;
         }
     }
 
@@ -151,7 +168,25 @@ public final class Client implements AutoCloseable {
         return new Membership(id, generation, partitions);
     }
 
+    /**
+     * Uma falha de rede é devolvida a quem chamou (a requisição não é repetida sozinha);
+     * a chamada seguinte abre uma conexão nova.
+     */
     private synchronized PayloadReader call(byte cmd, PayloadWriter payload) throws IOException {
+        if (closed) throw new IOException("Cliente fechado");
+        if (socket == null) connect();
+        try {
+            return exchange(cmd, payload);
+        } catch (BrokerException e) {
+            throw e;
+        } catch (IOException e) {
+            socket.close();
+            socket = null;
+            throw e;
+        }
+    }
+
+    private PayloadReader exchange(byte cmd, PayloadWriter payload) throws IOException {
         Framing.writeFrame(out, cmd, payload.toByteArray());
         int length = in.readInt();
         if (length < 1 || length > Framing.MAX_FRAME) throw new IOException("Frame inválido: " + length);
@@ -166,7 +201,8 @@ public final class Client implements AutoCloseable {
     }
 
     @Override
-    public void close() throws IOException {
-        socket.close();
+    public synchronized void close() throws IOException {
+        closed = true;
+        if (socket != null) socket.close();
     }
 }
