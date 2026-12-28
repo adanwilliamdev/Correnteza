@@ -1,0 +1,13 @@
+services:
+  broker:
+    build: .
+    ports:
+      # O broker não tem autenticação: publique apenas na própria máquina.
+      - "127.0.0.1:9092:9092"
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - broker-data:/data
+    restart: unless-stopped
+
+volumes:
+  broker-data:
