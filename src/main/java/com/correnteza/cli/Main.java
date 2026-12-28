@@ -113,7 +113,16 @@ public final class Main {
             }
         }));
         while (true) {
-            consumer.poll(1_000, Main::print);
+            try {
+                consumer.poll(1_000, Main::print);
+            } catch (IOException e) {
+                System.err.println("Falha ao consumir, tentando de novo: " + e.getMessage());
+                try {
+                    Thread.sleep(1_000);
+                } catch (InterruptedException interrupted) {
+                    return;
+                }
+            }
         }
     }
 
