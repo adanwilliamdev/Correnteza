@@ -8,10 +8,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.ToLongBiFunction;
 
 /**
  * Offsets confirmados, um arquivo por consumer group. Cada commit reescreve o arquivo
@@ -21,7 +22,16 @@ public final class OffsetStore {
     private static final String SUFFIX = ".offsets";
 
     private final Path dir;
-    private final Map<String, SortedMap<String, Long>> groups = new HashMap<>();
+    private final Map<String, Group> groups = new ConcurrentHashMap<>();
+
+    /** Commits são serializados por grupo; leituras usam o último mapa publicado, sem lock. */
+    private static final class Group {
+        volatile SortedMap<String, Long> offsets;
+
+        Group(SortedMap<String, Long> offsets) {
+            this.offsets = offsets;
+        }
+    }
 
     public OffsetStore(Path dir) throws IOException {
         this.dir = dir;
@@ -34,30 +44,55 @@ public final class OffsetStore {
                     int i = line.lastIndexOf('=');
                     if (i > 0) offsets.put(line.substring(0, i), Long.parseLong(line.substring(i + 1)));
                 }
-                groups.put(name.substring(0, name.length() - SUFFIX.length()), offsets);
+                groups.put(name.substring(0, name.length() - SUFFIX.length()), new Group(offsets));
             }
         }
     }
 
-    public synchronized void commit(String group, String topic, int partition, long offset)
-            throws IOException {
+    public void commit(String group, String topic, int partition, long offset) throws IOException {
         Names.validate(group);
-        SortedMap<String, Long> offsets = new TreeMap<>(groups.getOrDefault(group, new TreeMap<>()));
-        offsets.put(topic + ":" + partition, offset);
-        persist(group, offsets);
-        groups.put(group, offsets); // só atualiza a memória se o disco aceitou
+        Group g = groups.computeIfAbsent(group, k -> new Group(new TreeMap<>()));
+        synchronized (g) {
+            SortedMap<String, Long> offsets = new TreeMap<>(g.offsets);
+            offsets.put(topic + ":" + partition, offset);
+            persist(group, offsets);
+            g.offsets = offsets; // só atualiza a memória se o disco aceitou
+        }
+    }
+
+    /**
+     * Reduz os offsets que passam do fim do log (perda de dados), para o grupo não
+     * pular as próximas mensagens.
+     *
+     * @param endOffset (tópico, partição) → fim do log, ou -1 se não existir
+     */
+    public void clamp(ToLongBiFunction<String, Integer> endOffset) throws IOException {
+        for (var group : snapshot().entrySet()) {
+            for (var entry : group.getValue().entrySet()) {
+                int i = entry.getKey().lastIndexOf(':');
+                String topic = entry.getKey().substring(0, i);
+                int partition = Integer.parseInt(entry.getKey().substring(i + 1));
+                long end = endOffset.applyAsLong(topic, partition);
+                if (end >= 0 && entry.getValue() > end) {
+                    System.getLogger(OffsetStore.class.getName()).log(System.Logger.Level.WARNING,
+                            "Grupo " + group.getKey() + " em " + entry.getKey() + ": offset "
+                                    + entry.getValue() + " além do fim do log, ajustado para " + end);
+                    commit(group.getKey(), topic, partition, end);
+                }
+            }
+        }
     }
 
     /** @return o offset confirmado, ou 0 se o grupo nunca confirmou */
-    public synchronized long fetch(String group, String topic, int partition) {
-        SortedMap<String, Long> offsets = groups.get(group);
-        return offsets == null ? 0 : offsets.getOrDefault(topic + ":" + partition, 0L);
+    public long fetch(String group, String topic, int partition) {
+        Group g = groups.get(group);
+        return g == null ? 0 : g.offsets.getOrDefault(topic + ":" + partition, 0L);
     }
 
     /** Cópia de tudo: grupo → ("topico:particao" → offset). */
-    public synchronized Map<String, SortedMap<String, Long>> snapshot() {
+    public Map<String, SortedMap<String, Long>> snapshot() {
         Map<String, SortedMap<String, Long>> copy = new TreeMap<>();
-        groups.forEach((g, o) -> copy.put(g, new TreeMap<>(o)));
+        groups.forEach((name, g) -> copy.put(name, new TreeMap<>(g.offsets)));
         return copy;
     }
 
