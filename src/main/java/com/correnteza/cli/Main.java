@@ -7,6 +7,7 @@ import com.correnteza.client.Client;
 import com.correnteza.client.Producer;
 import com.correnteza.storage.PartitionLog.Entry;
 import com.correnteza.storage.Record;
+import com.correnteza.protocol.Tls;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -29,7 +30,8 @@ public final class Main {
               bench <mensagens> <bytes> <lote> [produtores]   mede a vazão de escrita
 
             Os comandos de cliente usam CORRENTEZA_HOST (localhost), CORRENTEZA_PORT (9092)
-            e CORRENTEZA_TOKEN.
+            CORRENTEZA_TOKEN e, com TLS, CORRENTEZA_TLS_TRUSTSTORE[_PASSWORD]
+            ou CORRENTEZA_TLS=true.
             """;
 
     private Main() {}
@@ -83,14 +85,14 @@ public final class Main {
             System.out.println("AVISO: escutando em " + config.host() + " sem CORRENTEZA_TOKEN");
         }
         System.out.println("Correnteza em " + config.host() + ":" + server.port()
-                + " | painel em http://localhost:" + server.metricsPort() + " | dados em " + config.dataDir());
+                + " | painel em " + (config.tls() == null ? "http" : "https") + "://localhost:" + server.metricsPort() + " | dados em " + config.dataDir());
         Thread.currentThread().join();
     }
 
     private static void produce(String[] args) throws IOException {
         require(args, 2);
         String key = args.length > 3 && args[2].equals("--key") ? args[3] : null;
-        try (var producer = new Producer(host(), port(), token());
+        try (var producer = new Producer(host(), port(), token(), Tls.clientFromEnv(System.getenv()));
              var lines = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = lines.readLine()) != null) {
@@ -175,7 +177,7 @@ public final class Main {
     }
 
     private static Client connect() throws IOException {
-        return new Client(host(), port(), token());
+        return new Client(host(), port(), token(), Tls.clientFromEnv(System.getenv()));
     }
 
     private static String host() {
