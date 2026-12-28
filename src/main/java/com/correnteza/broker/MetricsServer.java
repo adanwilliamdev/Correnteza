@@ -3,6 +3,9 @@ package com.correnteza.broker;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
+import javax.net.ssl.SSLContext;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -21,11 +24,17 @@ final class MetricsServer implements AutoCloseable {
     private final HttpServer http;
     private final String token;
 
-    MetricsServer(String host, int port, String token,
+    MetricsServer(String host, int port, String token, SSLContext tls,
                   Supplier<String> metrics, Supplier<String> status) throws IOException {
         this.token = token;
         byte[] dashboard = loadDashboard();
-        http = HttpServer.create(new InetSocketAddress(host, port), 0);
+        if (tls == null) {
+            http = HttpServer.create(new InetSocketAddress(host, port), 0);
+        } else {
+            HttpsServer https = HttpsServer.create(new InetSocketAddress(host, port), 0);
+            https.setHttpsConfigurator(new HttpsConfigurator(tls));
+            http = https;
+        }
         http.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         http.createContext("/health", x -> reply(x, 200, "text/plain", bytes("OK\n")));
         http.createContext("/metrics", secured(x ->
