@@ -7,6 +7,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
@@ -17,9 +18,16 @@ public final class TopicStore implements AutoCloseable {
 
     private final Path dir;
     private final LogConfig config;
+    private final Set<String> compacted;
     private final Map<String, List<PartitionLog>> topics = new ConcurrentHashMap<>();
 
     public TopicStore(Path dir, LogConfig config) throws IOException {
+        this(dir, config, Set.of());
+    }
+
+    /** @param compacted tópicos que guardam o último valor por chave, sem retenção por idade ou tamanho */
+    public TopicStore(Path dir, LogConfig config, Set<String> compacted) throws IOException {
+        this.compacted = Set.copyOf(compacted);
         this.dir = dir;
         this.config = config;
         Files.createDirectories(dir);
@@ -57,8 +65,11 @@ public final class TopicStore implements AutoCloseable {
 
     private List<PartitionLog> open(String name, int partitions) throws IOException {
         List<PartitionLog> logs = new ArrayList<>(partitions);
+        LogConfig own = compacted.contains(name)
+                ? new LogConfig(config.maxSegmentBytes(), config.indexInterval(), 0, 0)
+                : config;
         for (int i = 0; i < partitions; i++) {
-            logs.add(new PartitionLog(dir.resolve(name).resolve("p" + i), config));
+            logs.add(new PartitionLog(dir.resolve(name).resolve("p" + i), own));
         }
         return List.copyOf(logs);
     }
@@ -80,6 +91,12 @@ public final class TopicStore implements AutoCloseable {
         SortedMap<String, Integer> out = new TreeMap<>();
         topics.forEach((name, logs) -> out.put(name, logs.size()));
         return out;
+    }
+
+    public void compact() throws IOException {
+        for (String name : compacted) {
+            for (PartitionLog log : topics.getOrDefault(name, List.of())) log.compact();
+        }
     }
 
     public void enforceRetention() throws IOException {
