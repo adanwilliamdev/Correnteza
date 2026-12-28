@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.net.ssl.SSLContext;
 
 /**
  * Produtor idempotente: se a conexão cair antes da resposta, ele reconecta e reenvia
@@ -23,6 +24,7 @@ public final class Producer implements AutoCloseable {
     private final String host;
     private final int port;
     private final String token;
+    private final SSLContext tls;
     private final Map<String, Integer> sequences = new HashMap<>();
     private final Map<String, Integer> partitionCounts = new HashMap<>();
     private Client client;
@@ -34,12 +36,18 @@ public final class Producer implements AutoCloseable {
     }
 
     public Producer(String host, int port, String token) {
+        this(host, port, token, null);
+    }
+
+    /** @param tls null para conexão sem criptografia */
+    public Producer(String host, int port, String token, SSLContext tls) {
+        this.tls = tls;
         this.host = host;
         this.port = port;
         this.token = token;
     }
 
-    /** Envia texto. A mesma chave vai sempre para a mesma partição; sem chave, alterna. */
+    /** Envia texto ({@code value} null apaga a chave em tópicos compactados). A mesma chave vai sempre para a mesma partição; sem chave, alterna. */
     public synchronized Client.ProduceResult send(String topic, String key, String value)
             throws IOException {
         int partitions = partitionCount(topic);
@@ -47,7 +55,7 @@ public final class Producer implements AutoCloseable {
         int partition = k == null
                 ? Math.floorMod(roundRobin++, partitions)
                 : Client.partitionFor(k, partitions);
-        return send(topic, partition, List.of(new Entry(k, value.getBytes(StandardCharsets.UTF_8))));
+        return send(topic, partition, List.of(new Entry(k, value == null ? null : value.getBytes(StandardCharsets.UTF_8))));
     }
 
     private int partitionCount(String topic) throws IOException {
@@ -115,7 +123,7 @@ public final class Producer implements AutoCloseable {
 
     private Client connection() throws IOException {
         if (client == null) {
-            Client c = new Client(host, port, token);
+            Client c = new Client(host, port, token, tls);
             try {
                 if (producerId == 0) producerId = c.initProducer();
             } catch (IOException e) {
