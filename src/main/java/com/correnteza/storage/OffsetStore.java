@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.ToLongBiFunction;
 
 /**
@@ -50,14 +51,36 @@ public final class OffsetStore {
     }
 
     public void commit(String group, String topic, int partition, long offset) throws IOException {
-        Names.validate(group);
-        Group g = groups.computeIfAbsent(group, k -> new Group(new TreeMap<>()));
+        commitIf(group, topic, partition, offset, () -> true);
+    }
+
+    /**
+     * Confirma somente se {@code allowed} valer no momento da gravação. A checagem roda dentro
+     * do lock do grupo, então um commit antigo nunca é gravado depois do commit do novo dono.
+     *
+     * @return false se a checagem recusou
+     */
+    public boolean commitIf(String group, String topic, int partition, long offset,
+                            BooleanSupplier allowed) throws IOException {
+        Group g = group(Names.validate(group));
         synchronized (g) {
+            if (!allowed.getAsBoolean()) return false;
             SortedMap<String, Long> offsets = new TreeMap<>(g.offsets);
             offsets.put(topic + ":" + partition, offset);
             persist(group, offsets);
             g.offsets = offsets; // só atualiza a memória se o disco aceitou
+            return true;
         }
+    }
+
+    private synchronized Group group(String name) {
+        Group g = groups.get(name);
+        if (g == null) {
+            Names.rejectCaseClash(name, groups.keySet());
+            g = new Group(new TreeMap<>());
+            groups.put(name, g);
+        }
+        return g;
     }
 
     /**
