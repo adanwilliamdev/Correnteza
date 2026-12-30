@@ -33,6 +33,7 @@ final class Segment implements AutoCloseable {
     private long size;
     private long count;
     private long lastAppendMillis;
+    private long firstAppendMillis;
 
     Segment(Path dir, long baseOffset, int indexInterval, boolean last, Consumer<Record> onRecover)
             throws IOException {
@@ -63,6 +64,7 @@ final class Segment implements AutoCloseable {
         long fileSize = channel.size();
         Record r;
         while (size < fileSize && (r = readAt(size, fileSize)) != null) {
+            if (size == 0) firstAppendMillis = r.timestamp();
             indexIfNeeded(r.offset(), size);
             onRecover.accept(r);
             nextOffset = r.offset() + 1;
@@ -102,6 +104,7 @@ final class Segment implements AutoCloseable {
             channel.truncate(position); // não deixa registro pela metade no meio do log
             throw e;
         }
+        if (position == 0) firstAppendMillis = record.timestamp();
         indexIfNeeded(record.offset(), position);
         size += bytes.capacity();
         nextOffset = record.offset() + 1;
@@ -186,6 +189,7 @@ final class Segment implements AutoCloseable {
     long nextOffset() { return nextOffset; }
     long size() { return size; }
     long lastAppendMillis() { return lastAppendMillis; }
+    long firstAppendMillis() { return firstAppendMillis; }
 
     @Override
     public void close() throws IOException {
