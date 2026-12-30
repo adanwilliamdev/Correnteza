@@ -15,4 +15,14 @@ public final class Names {
         }
         return name;
     }
+
+    /** Em Windows e macOS, "Vendas" e "vendas" seriam o mesmo arquivo. */
+    static void rejectCaseClash(String name, Iterable<String> existing) {
+        for (String other : existing) {
+            if (!other.equals(name) && other.equalsIgnoreCase(name)) {
+                throw new IllegalArgumentException(
+                        "Nome '" + name + "' difere de '" + other + "' apenas por maiúsculas");
+            }
+        }
+    }
 }
