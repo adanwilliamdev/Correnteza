@@ -108,6 +108,9 @@ flowchart LR
 O `fsync` é a parte cara da escrita durável. Ele acontece **fora** do lock de escrita: enquanto uma
 thread sincroniza o disco, as outras continuam gravando, e o próximo `fsync` cobre todas de uma vez.
 
+Consumidores e seguidores só recebem o que já passou por fsync (inclusive o gravado com `acks=0`).
+Se um fsync falhar, a partição recusa novas escritas até o broker reiniciar.
+
 ### Produtor idempotente
 
 Se a conexão cai depois que o broker gravou, mas antes de a resposta chegar, um reenvio comum
@@ -162,6 +165,7 @@ cr bench 100000 100 1 32    # mensagens, bytes, lote, produtores
 | `CORRENTEZA_MAX_REQUEST_BYTES` | 8 MiB |
 | `CORRENTEZA_MAX_IN_FLIGHT_BYTES` | 64 MiB |
 | `CORRENTEZA_SEGMENT_BYTES` | 64 MiB |
+| `CORRENTEZA_SEGMENT_MS` | 1 h; idade para fechar o segmento ativo (`0` = só por tamanho) |
 | `CORRENTEZA_RETENTION_MS` / `CORRENTEZA_RETENTION_BYTES` | 24 h / 512 MiB por partição (`0` = sem limite) |
 | `CORRENTEZA_SESSION_TIMEOUT_MS` | `10000` |
 | `CORRENTEZA_REQUEST_TIMEOUT_MS` | `30000` (receber um frame e enviar a resposta) |
