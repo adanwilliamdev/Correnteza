@@ -127,12 +127,12 @@ final class RequestHandler {
         if (maxWait > 0) log.awaitOffset(offset, Math.min(maxWait, MAX_WAIT_MILLIS));
         int limit = Math.min(Math.min(maxBytes, MAX_FETCH_BYTES), responseBudgetTotal);
         reserve(reservation, limit); // depois do long poll, para a espera não prender orçamento
-        List<Record> records = log.read(offset, limit);
+        List<Record> records = log.readDurable(offset, limit);
         // Um único registro maior que o limite é sempre devolvido: conta o excedente.
         long actual = records.stream().mapToLong(Record::serializedSize).sum();
         if (actual > limit) reserve(reservation, (int) Math.min(actual, responseBudgetTotal) - limit);
         metrics.recordsFetched.add(records.size());
-        PayloadWriter out = new PayloadWriter().putLong(log.endOffset()).putInt(records.size());
+        PayloadWriter out = new PayloadWriter().putLong(log.durableEndOffset()).putInt(records.size());
         for (Record r : records) out.putBytes(r.serialize());
         return out.toByteArray();
     }
@@ -157,13 +157,13 @@ final class RequestHandler {
         if (offset < 0 || offset > log.endOffset()) {
             throw new BrokerException(ErrorCode.INVALID_REQUEST, "Offset fora do log: " + offset);
         }
-        if (!groups.canCommit(group, topic, partition, memberId, generation,
-                topics.partitionCount(topic))) {
+        log.sync(offset); // um offset confirmado nunca pode passar do que está em disco
+        int partitions = topics.partitionCount(topic);
+        if (!offsets.commitIf(group, topic, partition, offset,
+                () -> groups.canCommit(group, topic, partition, memberId, generation, partitions))) {
             throw new BrokerException(ErrorCode.REBALANCE_REQUIRED,
                     "A partição não pertence mais a este membro");
         }
-        log.sync(offset); // um offset confirmado nunca pode passar do que está em disco
-        offsets.commit(group, topic, partition, offset);
         return new byte[0];
     }
 
