@@ -37,6 +37,8 @@ public final class PartitionLog implements AutoCloseable {
     /** Só uma thread faz fsync por vez; as outras aproveitam o resultado (group commit). */
     private final ReentrantLock syncLock = new ReentrantLock();
     private volatile long durableEndOffset;
+    /** Depois de um fsync que falhou não dá para saber o que chegou ao disco: a partição para. */
+    private volatile IOException syncFailure;
 
     public PartitionLog(Path dir, LogConfig config) throws IOException {
         this.dir = dir;
@@ -81,12 +83,17 @@ public final class PartitionLog implements AutoCloseable {
         Appended result;
         lock.lock();
         try {
-            ensureOpen();
+            ensureWritable();
             int skip = 0;
             long first = -1;
             ProducerStates.Run run = producerId == 0 ? null : producers.get(producerId);
+            // Depois de compactar e reiniciar, só sobra o último registro do último lote.
+            // Um lote que termina exatamente nele é o reenvio desse lote.
+            boolean resentLastBatch = run != null && baseSequence < run.firstSequence()
+                    && baseSequence + batch.size() - 1 == run.lastSequence();
             if (run != null) {
-                if (baseSequence < run.firstSequence() || baseSequence > run.lastSequence() + 1) {
+                if (!resentLastBatch
+                        && (baseSequence < run.firstSequence() || baseSequence > run.lastSequence() + 1)) {
                     throw new OutOfOrderSequenceException("Sequência " + baseSequence
                             + " fora de ordem; esperada " + (run.lastSequence() + 1));
                 }
@@ -129,12 +136,22 @@ public final class PartitionLog implements AutoCloseable {
             } finally {
                 lock.unlock();
             }
+            ensureHealthy();
             try {
                 segment.flush();
-            } catch (ClosedChannelException e) {
-                // A retenção apagou o segmento; ele já tinha passado por fsync ao ser fechado.
+            } catch (IOException e) {
                 lock.lock();
-                try { ensureOpen(); } finally { lock.unlock(); }
+                try {
+                    ensureOpen();
+                    // Canal fechado só é inofensivo se a retenção apagou o segmento
+                    // (ele já tinha passado por fsync ao ser fechado).
+                    if (!(e instanceof ClosedChannelException) || segments.contains(segment)) {
+                        syncFailure = e;
+                        throw e;
+                    }
+                } finally {
+                    lock.unlock();
+                }
             }
             durableEndOffset = end;
         } finally {
@@ -184,6 +201,22 @@ public final class PartitionLog implements AutoCloseable {
 
     private record View(Segment segment, long size) {}
 
+    /**
+     * Como {@link #read}, mas só devolve o que já passou por fsync: um consumidor ou seguidor
+     * nunca vê um registro que uma queda de energia possa apagar.
+     */
+    public List<Record> readDurable(long startOffset, int maxBytes) throws IOException {
+        if (syncFailure == null) sync(endOffset());
+        long limit = durableEndOffset;
+        List<Record> records = read(startOffset, maxBytes);
+        return records.stream().filter(r -> r.offset() < limit).toList();
+    }
+
+    /** Offset até onde o log está garantido em disco. */
+    public long durableEndOffset() {
+        return durableEndOffset;
+    }
+
     /** Garante em disco todos os registros anteriores a {@code endOffset}. */
     public void sync(long endOffset) throws IOException {
         if (endOffset > 0) awaitDurable(endOffset - 1);
@@ -206,7 +239,7 @@ public final class PartitionLog implements AutoCloseable {
     public void appendReplica(List<Record> records) throws IOException {
         lock.lock();
         try {
-            ensureOpen();
+            ensureWritable();
             for (Record r : records) {
                 if (r.offset() < active().nextOffset()) {
                     throw new IOException("Offset replicado fora de ordem: " + r.offset());
@@ -308,11 +341,18 @@ public final class PartitionLog implements AutoCloseable {
         }
     }
 
-    /** Apaga segmentos fechados que passaram do limite de idade ou de tamanho. */
+    /**
+     * Fecha o segmento ativo se ele envelheceu e apaga os fechados que passaram do limite
+     * de idade ou de tamanho.
+     */
     public void enforceRetention() throws IOException {
         lock.lock();
         try {
             if (closed) return;
+            if (syncFailure == null && config.segmentMillis() > 0 && active().size() > 0
+                    && System.currentTimeMillis() - active().firstAppendMillis() >= config.segmentMillis()) {
+                roll();
+            }
             long total = segments.stream().mapToLong(Segment::size).sum();
             long now = System.currentTimeMillis();
             while (segments.size() > 1) {
@@ -332,7 +372,12 @@ public final class PartitionLog implements AutoCloseable {
 
     private void roll() throws IOException {
         Segment old = active();
-        old.flush();
+        try {
+            old.flush();
+        } catch (IOException e) {
+            syncFailure = e;
+            throw e;
+        }
         segments.add(openSegment(old.nextOffset(), true));
     }
 
@@ -342,6 +387,17 @@ public final class PartitionLog implements AutoCloseable {
 
     private void ensureOpen() throws IOException {
         if (closed) throw new IOException("Log fechado: " + dir);
+    }
+
+    private void ensureHealthy() throws IOException {
+        if (syncFailure != null) {
+            throw new IOException("Falha anterior de fsync em " + dir + "; reinicie o broker", syncFailure);
+        }
+    }
+
+    private void ensureWritable() throws IOException {
+        ensureOpen();
+        ensureHealthy();
     }
 
     /** Offset mais antigo ainda armazenado. */
