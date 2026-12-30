@@ -116,7 +116,8 @@ public record BrokerConfig(String host, int port, int metricsPort, Path dataDir,
                         number(env, "CORRENTEZA_SEGMENT_BYTES", l.maxSegmentBytes()),
                         l.indexInterval(),
                         number(env, "CORRENTEZA_RETENTION_MS", l.retentionMillis()),
-                        number(env, "CORRENTEZA_RETENTION_BYTES", l.retentionBytes())),
+                        number(env, "CORRENTEZA_RETENTION_BYTES", l.retentionBytes()),
+                        number(env, "CORRENTEZA_SEGMENT_MS", l.segmentMillis())),
                 env.getOrDefault("CORRENTEZA_TOKEN", ""),
                 (int) number(env, "CORRENTEZA_REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT)), env);
     }
