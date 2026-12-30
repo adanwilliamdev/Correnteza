@@ -57,6 +57,7 @@ public final class TopicStore implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Tópico '" + name + "' já existe com " + existing.size() + " partições");
         }
+        Names.rejectCaseClash(name, topics.keySet());
         Path tmp = Files.createTempDirectory(dir, ".new-");
         for (int i = 0; i < partitions; i++) Files.createDirectory(tmp.resolve("p" + i));
         Files.move(tmp, dir.resolve(name), StandardCopyOption.ATOMIC_MOVE);
@@ -66,7 +67,7 @@ public final class TopicStore implements AutoCloseable {
     private List<PartitionLog> open(String name, int partitions) throws IOException {
         List<PartitionLog> logs = new ArrayList<>(partitions);
         LogConfig own = compacted.contains(name)
-                ? new LogConfig(config.maxSegmentBytes(), config.indexInterval(), 0, 0)
+                ? new LogConfig(config.maxSegmentBytes(), config.indexInterval(), 0, 0, config.segmentMillis())
                 : config;
         for (int i = 0; i < partitions; i++) {
             logs.add(new PartitionLog(dir.resolve(name).resolve("p" + i), own));
